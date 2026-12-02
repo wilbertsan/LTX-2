@@ -6,38 +6,64 @@ ENV PYTHONDONTWRITEBYTECODE=1
 
 WORKDIR /workspace/LTX-2
 
-# Dependências do sistema
+# ---------------------------------------------------------
+# Sistema
+# ---------------------------------------------------------
+
 RUN apt-get update && apt-get install -y \
     python3 \
-    python3-pip \
     python3-dev \
+    python3-pip \
+    build-essential \
     git \
     curl \
     wget \
     ffmpeg \
     libgl1 \
     libglib2.0-0 \
-    build-essential \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Instala uv
+# ---------------------------------------------------------
+# uv
+# ---------------------------------------------------------
+
 RUN curl -LsSf https://astral.sh/uv/install.sh | sh
 
 ENV PATH="/root/.local/bin:${PATH}"
 
-# Copia o projeto
+# ---------------------------------------------------------
+# Código LTX-2
+# ---------------------------------------------------------
+
 COPY . .
 
-# Instala dependências do projeto
+# ---------------------------------------------------------
+# Dependências LTX-2
+#
+# O projeto atual utiliza torch CUDA 13.2 e natten.
+# ---------------------------------------------------------
+
 RUN uv sync --frozen --extra natten
 
-# Instala RunPod SDK
+# ---------------------------------------------------------
+# RunPod Serverless SDK
+# ---------------------------------------------------------
+
 RUN uv pip install runpod
 
-# Diretório para modelos
-RUN mkdir -p /workspace/models
+# ---------------------------------------------------------
+# Modelos
+# ---------------------------------------------------------
 
-ENV MODEL_DIR=/workspace/models
+ENV MODEL_DIR=/workspace/models/LTX-2.5
 
-# Handler Serverless
-CMD ["uv", "run", "python", "handler.py"]
+RUN mkdir -p ${MODEL_DIR}
+
+# ---------------------------------------------------------
+# Runtime
+# ---------------------------------------------------------
+
+ENV PYTHONUNBUFFERED=1
+
+CMD ["uv", "run", "python", "-u", "handler.py"]
