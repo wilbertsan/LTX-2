@@ -25,8 +25,8 @@ ENV PATH="/root/.local/bin:$PATH"
 # Código do LTX-2
 COPY . .
 
-# Dependências
-RUN uv sync --frozen --extra natten
+# Dependências do LTX-2
+RUN uv sync --extra natten
 
 # RunPod
 RUN uv pip install runpod
