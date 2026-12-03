@@ -31,7 +31,7 @@ RUN uv sync --extra natten
 # RunPod
 RUN uv pip install runpod
 
-ENV MODEL_DIR=/workspace/models/LTX-2.5
+ENV MODEL_DIR=/runpod-volume/LTX-2.5
 
 RUN mkdir -p ${MODEL_DIR}
 
