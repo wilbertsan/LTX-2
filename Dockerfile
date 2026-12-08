@@ -31,8 +31,12 @@ RUN uv sync --extra natten
 # RunPod
 RUN uv pip install runpod
 
-ENV MODEL_DIR=/runpod-volume/LTX-2.5
-
-RUN mkdir -p ${MODEL_DIR}
+# Modelos: o handler detecta automaticamente o layout do volume
+# (/runpod-volume/LTX-2.5, /runpod-volume/models/ltx-2.5, ...) ou usa
+# MODEL_DIR se definido. Ajustes de memória podem ser sobrescritos no endpoint.
+ENV LTX_OFFLOAD=cpu
+ENV LTX_QUANTIZATION=fp8-cast
+ENV LTX_WIDTH=640
+ENV LTX_HEIGHT=384
 
 CMD ["uv", "run", "python", "-u", "handler.py"]
