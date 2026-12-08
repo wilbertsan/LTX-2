@@ -22,7 +22,7 @@ from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "6-monitor"
+SERVICE_VERSION = "7-deliver"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -216,9 +216,7 @@ def _publish_video(output_file: Path) -> dict:
     # RETURN_BASE64: "1" sempre inclui; "0" nunca; ausente inclui só quando a
     # cópia para o volume falhou e o arquivo é pequeno (teste/uso imediato).
     flag = os.getenv("RETURN_BASE64", "auto").lower()
-    include = flag == "1" or (
-        flag not in {"0", "false"} and "video_path" not in published and output_file.stat().st_size <= 8 * 1024 * 1024
-    )
+    include = flag == "1" or (flag not in {"0", "false"} and output_file.stat().st_size <= 8 * 1024 * 1024)
     if include:
         published["video_base64"] = base64.b64encode(output_file.read_bytes()).decode("ascii")
 
