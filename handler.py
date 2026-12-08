@@ -42,6 +42,13 @@ CANDIDATE_DIRS = [
     "/models/ltx-2.5",
 ]
 
+# Cached models do Runpod: o snapshot do repo HF fica em .../snapshots/<hash>/.
+# O snapshot tem o mesmo layout do repo (diffusion_models/, text_encoders/, ...).
+HF_CACHE_GLOBS = [
+    "/runpod-volume/huggingface-cache/hub/models--Lightricks--LTX-2.5/snapshots/*",
+    "/root/.cache/huggingface/hub/models--Lightricks--LTX-2.5/snapshots/*",
+]
+
 # O pipeline é carregado uma única vez por worker e reutilizado entre jobs.
 # Com --offload cpu a primeira inferência lê os pesos do disco; as seguintes
 # reutilizam o cache em RAM do próprio processo.
@@ -62,6 +69,11 @@ def find_model_dir(override=None) -> Path:
             candidate = Path(value)
             if candidate not in candidates:
                 candidates.append(candidate)
+
+    for pattern in HF_CACHE_GLOBS:
+        for cached in sorted(Path("/").glob(pattern.lstrip("/")), reverse=True):
+            if cached.is_dir() and cached not in candidates:
+                candidates.insert(0, cached)
 
     for candidate in candidates:
         if _is_model_dir(candidate):
@@ -145,12 +157,19 @@ def _publish_video(output_file: Path) -> dict:
         try:
             volume_dir.mkdir(parents=True, exist_ok=True)
             destination = volume_dir / output_file.name
-            shutil.copy2(output_file, destination)
+            # copyfile evita copystat/chmod, que o FUSE do volume global recusa (EPERM).
+            shutil.copyfile(output_file, destination)
             published["video_path"] = str(destination)
         except OSError as exc:
-            published["video_path_error"] = str(exc)
+            published["video_path_error"] = f"{type(exc).__name__}: {exc}"
 
-    if os.getenv("RETURN_BASE64", "0") == "1":
+    # RETURN_BASE64: "1" sempre inclui; "0" nunca; ausente inclui só quando a
+    # cópia para o volume falhou e o arquivo é pequeno (teste/uso imediato).
+    flag = os.getenv("RETURN_BASE64", "auto").lower()
+    include = flag == "1" or (
+        flag not in {"0", "false"} and "video_path" not in published and output_file.stat().st_size <= 8 * 1024 * 1024
+    )
+    if include:
         published["video_base64"] = base64.b64encode(output_file.read_bytes()).decode("ascii")
 
     return published
@@ -193,6 +212,15 @@ def handler(job):
     )
 
     started = time.perf_counter()
+    first_segment_seconds: float | None = None
+
+    def timed_segments(segments):
+        nonlocal first_segment_seconds
+        for segment in segments:
+            if first_segment_seconds is None:
+                first_segment_seconds = round(time.perf_counter() - started, 1)
+            yield segment
+
     # Um job por vez por worker: evita duas inferências disputando a GPU.
     with _inference_lock, torch.inference_mode():
         try:
@@ -208,7 +236,7 @@ def handler(job):
                 tiling_config=AUTO_TILING,
             )
             encode_media_segments(
-                chunks,
+                timed_segments(chunks),
                 fps=frame_rate,
                 output_path=output_file,
                 video_chunks_number=None,
@@ -231,6 +259,7 @@ def handler(job):
         "model_dir": str(model_dir),
         "model_loaded_this_job": loaded_now,
         "generation_seconds": generation_seconds,
+        "first_segment_seconds": first_segment_seconds,
         "video_local_path": str(output_file),
         "video_size_bytes": output_file.stat().st_size,
     }
