@@ -18,7 +18,7 @@ from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "4-gpuinfo"
+SERVICE_VERSION = "5-autogpu"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -54,6 +54,8 @@ HF_CACHE_GLOBS = [
 # reutilizam o cache em RAM do próprio processo.
 _pipeline: DistilledPipeline | None = None
 _pipeline_key: tuple[str, str, str] | None = None
+_effective_offload: str = ""
+_effective_quantization: str = ""
 _pipeline_lock = threading.Lock()
 _inference_lock = threading.Lock()
 
@@ -114,10 +116,12 @@ def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> Distill
 
     offload_mode = OffloadMode[offload.upper()] if offload and offload != "none" else OffloadMode.NONE
 
+    device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
     return DistilledPipeline(
         model_paths=model_paths,
         spatial_upsampler_path=str(model_dir / REQUIRED_FILES["upsampler"]),
         loras=(),
+        device=device,
         quantization=policy,
         offload_mode=offload_mode,
     )
@@ -127,8 +131,12 @@ def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
     """Retorna o pipeline do worker, construindo-o só na primeira chamada."""
     global _pipeline, _pipeline_key
 
+    global _effective_offload, _effective_quantization
+
     quantization = os.getenv("LTX_QUANTIZATION", "fp8-cast")
-    offload = os.getenv("LTX_OFFLOAD", "cpu")
+    offload = os.getenv("LTX_OFFLOAD") or _default_offload()
+    _effective_offload = offload
+    _effective_quantization = quantization
     key = (str(model_dir), quantization, offload)
 
     with _pipeline_lock:
@@ -146,6 +154,14 @@ def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
         _pipeline_key = key
         print(f"[handler] pipeline carregado em {time.perf_counter() - started:.1f}s", flush=True)
         return _pipeline, True
+
+
+def _default_offload() -> str:
+    """Com VRAM suficiente, mantém os pesos na GPU (sem streaming por CPU)."""
+    if not torch.cuda.is_available():
+        return "cpu"
+    total_gb = torch.cuda.get_device_properties(0).total_memory / 1024**3
+    return "none" if total_gb >= 46 else "cpu"
 
 
 def _gpu_info() -> dict:
@@ -272,8 +288,8 @@ def handler(job):
         "service_version": SERVICE_VERSION,
         "prompt": prompt,
         "model_dir": str(model_dir),
-        "offload": os.getenv("LTX_OFFLOAD", "cpu"),
-        "quantization": os.getenv("LTX_QUANTIZATION", "fp8-cast"),
+        "offload": _effective_offload or os.getenv("LTX_OFFLOAD", "cpu"),
+        "quantization": _effective_quantization or os.getenv("LTX_QUANTIZATION", "fp8-cast"),
         "gpu": _gpu_info(),
         "gpu_peak_allocated_gb": (
             round(torch.cuda.max_memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else None

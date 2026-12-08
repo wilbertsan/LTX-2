@@ -33,8 +33,7 @@ RUN uv pip install runpod
 
 # Modelos: o handler detecta automaticamente o layout do volume
 # (/runpod-volume/LTX-2.5, /runpod-volume/models/ltx-2.5, ...) ou usa
-# MODEL_DIR se definido. Ajustes de memória podem ser sobrescritos no endpoint.
-ENV LTX_OFFLOAD=cpu
+# MODEL_DIR se definido. O offload é escolhido pela VRAM; sobrescreva com LTX_OFFLOAD.
 ENV LTX_QUANTIZATION=fp8-cast
 ENV LTX_WIDTH=640
 ENV LTX_HEIGHT=384
