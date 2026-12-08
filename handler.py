@@ -1,5 +1,7 @@
 import base64
+import logging
 import os
+import resource
 import shutil
 import threading
 import time
@@ -8,6 +10,8 @@ import uuid
 from pathlib import Path
 
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 from ltx_core.model.video_vae import AUTO_TILING  # noqa: E402
 from ltx_pipelines.distilled import DistilledPipeline  # noqa: E402
@@ -18,7 +22,7 @@ from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "5-autogpu"
+SERVICE_VERSION = "6-monitor"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -164,6 +168,24 @@ def _default_offload() -> str:
     return "none" if total_gb >= 46 else "cpu"
 
 
+def _start_monitor(stop_event: threading.Event) -> threading.Thread:
+    """Loga RSS e VRAM a cada 20s para mostrar onde o job esta parado."""
+
+    def loop() -> None:
+        while not stop_event.wait(20):
+            rss_gib = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024**2
+            if torch.cuda.is_available():
+                alloc = torch.cuda.memory_allocated() / 1024**3
+                reserved = torch.cuda.memory_reserved() / 1024**3
+            else:
+                alloc = reserved = 0.0
+            print(f"[monitor] rss={rss_gib:.1f}GiB cuda_alloc={alloc:.1f}GiB cuda_reserved={reserved:.1f}GiB", flush=True)
+
+    thread = threading.Thread(target=loop, daemon=True)
+    thread.start()
+    return thread
+
+
 def _gpu_info() -> dict:
     if not torch.cuda.is_available():
         return {"available": False}
@@ -252,6 +274,9 @@ def handler(job):
                 first_segment_seconds = round(time.perf_counter() - started, 1)
             yield segment
 
+    monitor_stop = threading.Event()
+    _start_monitor(monitor_stop)
+
     # Um job por vez por worker: evita duas inferências disputando a GPU.
     with _inference_lock, torch.inference_mode():
         try:
@@ -279,6 +304,7 @@ def handler(job):
                 "service_version": SERVICE_VERSION,
             }
         finally:
+            monitor_stop.set()
             torch.cuda.empty_cache()
 
     generation_seconds = round(time.perf_counter() - started, 1)
