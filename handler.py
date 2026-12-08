@@ -18,7 +18,7 @@ from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "2-loadonce"
+SERVICE_VERSION = "3-copyfix"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
