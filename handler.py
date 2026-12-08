@@ -18,7 +18,7 @@ from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "3-copyfix"
+SERVICE_VERSION = "4-gpuinfo"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -148,6 +148,18 @@ def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
         return _pipeline, True
 
 
+def _gpu_info() -> dict:
+    if not torch.cuda.is_available():
+        return {"available": False}
+    props = torch.cuda.get_device_properties(0)
+    return {
+        "available": True,
+        "name": props.name,
+        "capability": f"{props.major}.{props.minor}",
+        "total_gb": round(props.total_memory / 1024**3, 1),
+    }
+
+
 def _publish_video(output_file: Path) -> dict:
     published = {}
 
@@ -211,6 +223,9 @@ def handler(job):
         flush=True,
     )
 
+    if torch.cuda.is_available():
+        torch.cuda.reset_peak_memory_stats()
+
     started = time.perf_counter()
     first_segment_seconds: float | None = None
 
@@ -257,6 +272,12 @@ def handler(job):
         "service_version": SERVICE_VERSION,
         "prompt": prompt,
         "model_dir": str(model_dir),
+        "offload": os.getenv("LTX_OFFLOAD", "cpu"),
+        "quantization": os.getenv("LTX_QUANTIZATION", "fp8-cast"),
+        "gpu": _gpu_info(),
+        "gpu_peak_allocated_gb": (
+            round(torch.cuda.max_memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else None
+        ),
         "model_loaded_this_job": loaded_now,
         "generation_seconds": generation_seconds,
         "first_segment_seconds": first_segment_seconds,
@@ -267,5 +288,5 @@ def handler(job):
     return payload
 
 
-print(f"[handler] {SERVICE_VERSION} iniciado", flush=True)
+print(f"[handler] {SERVICE_VERSION} iniciado gpu={_gpu_info()}", flush=True)
 runpod.serverless.start({"handler": handler})
