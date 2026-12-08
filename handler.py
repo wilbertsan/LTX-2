@@ -1,16 +1,27 @@
 import base64
 import os
 import shutil
-import subprocess
-import sys
+import threading
+import time
+import traceback
 import uuid
 from pathlib import Path
 
-import runpod
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+from ltx_core.model.video_vae import AUTO_TILING  # noqa: E402
+from ltx_pipelines.distilled import DistilledPipeline  # noqa: E402
+from ltx_pipelines.utils.media_io import encode_media_segments  # noqa: E402
+from ltx_pipelines.utils.model_paths import ModelPaths  # noqa: E402
+from ltx_pipelines.utils.quantization_factory import QuantizationKind  # noqa: E402
+from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
+import runpod  # noqa: E402
+import torch  # noqa: E402
+
+SERVICE_VERSION = "2-loadonce"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
-# Arquivos obrigatórios, relativos à pasta que contém os modelos.
 REQUIRED_FILES = {
     "transformer": "diffusion_models/ltx-2.5-22b-distilled-transformer-bf16.safetensors",
     "text_encoder": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
@@ -19,8 +30,6 @@ REQUIRED_FILES = {
     "upsampler": "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
 }
 
-# O volume do RunPod é montado em /runpod-volume; o layout interno varia
-# (models/ltx-2.5, LTX-2.5, ltx-2.5, ...). Testamos os caminhos mais comuns.
 CANDIDATE_DIRS = [
     "/runpod-volume/LTX-2.5",
     "/runpod-volume/ltx-2.5",
@@ -33,13 +42,20 @@ CANDIDATE_DIRS = [
     "/models/ltx-2.5",
 ]
 
+# O pipeline é carregado uma única vez por worker e reutilizado entre jobs.
+# Com --offload cpu a primeira inferência lê os pesos do disco; as seguintes
+# reutilizam o cache em RAM do próprio processo.
+_pipeline: DistilledPipeline | None = None
+_pipeline_key: tuple[str, str, str] | None = None
+_pipeline_lock = threading.Lock()
+_inference_lock = threading.Lock()
+
 
 def _is_model_dir(path: Path) -> bool:
     return all((path / rel).is_file() for rel in REQUIRED_FILES.values())
 
 
-def find_model_dir(override=None):
-    """Retorna a primeira pasta que contém todos os pesos obrigatórios."""
+def find_model_dir(override=None) -> Path:
     candidates = []
     for value in (override, os.getenv("MODEL_DIR"), *CANDIDATE_DIRS):
         if value:
@@ -51,7 +67,6 @@ def find_model_dir(override=None):
         if _is_model_dir(candidate):
             return candidate
 
-    # Diagnóstico útil: mostra o que existe em cada caminho testado.
     details = []
     for candidate in candidates:
         if candidate.is_dir():
@@ -69,8 +84,59 @@ def find_model_dir(override=None):
     )
 
 
+def _snap64(value: int) -> int:
+    return max(64, int(round(int(value) / 64.0)) * 64)
+
+
+def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> DistilledPipeline:
+    model_paths = ModelPaths.from_split(
+        transformer_path=str(model_dir / REQUIRED_FILES["transformer"]),
+        text_encoder_path=str(model_dir / REQUIRED_FILES["text_encoder"]),
+        video_vae_path=str(model_dir / REQUIRED_FILES["video_vae"]),
+        audio_vae_path=str(model_dir / REQUIRED_FILES["audio_vae"]),
+    )
+
+    policy = None
+    if quantization and quantization != "none":
+        policy = QuantizationKind(quantization).to_policy(checkpoint_path=model_paths.transformer())
+
+    offload_mode = OffloadMode[offload.upper()] if offload and offload != "none" else OffloadMode.NONE
+
+    return DistilledPipeline(
+        model_paths=model_paths,
+        spatial_upsampler_path=str(model_dir / REQUIRED_FILES["upsampler"]),
+        loras=(),
+        quantization=policy,
+        offload_mode=offload_mode,
+    )
+
+
+def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
+    """Retorna o pipeline do worker, construindo-o só na primeira chamada."""
+    global _pipeline, _pipeline_key
+
+    quantization = os.getenv("LTX_QUANTIZATION", "fp8-cast")
+    offload = os.getenv("LTX_OFFLOAD", "cpu")
+    key = (str(model_dir), quantization, offload)
+
+    with _pipeline_lock:
+        if _pipeline is not None and _pipeline_key == key:
+            return _pipeline, False
+
+        if _pipeline is not None:
+            print(f"[handler] modelo mudou ({_pipeline_key} -> {key}); recarregando", flush=True)
+            _pipeline = None
+            _pipeline_key = None
+
+        started = time.perf_counter()
+        print(f"[handler] carregando pipeline de {model_dir} (quantization={quantization}, offload={offload})", flush=True)
+        _pipeline = _build_pipeline(model_dir, quantization, offload)
+        _pipeline_key = key
+        print(f"[handler] pipeline carregado em {time.perf_counter() - started:.1f}s", flush=True)
+        return _pipeline, True
+
+
 def _publish_video(output_file: Path) -> dict:
-    """Torna o vídeo recuperável: volume persistente e/ou base64."""
     published = {}
 
     volume_root = Path("/runpod-volume")
@@ -93,75 +159,78 @@ def _publish_video(output_file: Path) -> dict:
 def handler(job):
     data = job.get("input", {})
     prompt = data.get("prompt")
-
     if not prompt:
-        return {"error": "prompt is required"}
+        return {"error": "prompt is required", "service_version": SERVICE_VERSION}
 
     try:
         model_dir = find_model_dir(data.get("model_dir"))
     except FileNotFoundError as exc:
-        return {"status": "error", "message": str(exc)}
+        return {"status": "error", "message": str(exc), "service_version": SERVICE_VERSION}
+
+    frame_rate = float(data.get("frame_rate", 24))
+    num_frames = int(data.get("num_frames", 121))
+    num_frames = max(9, min(num_frames, 961))
+    height = _snap64(data.get("height", os.getenv("LTX_HEIGHT", "384")))
+    width = _snap64(data.get("width", os.getenv("LTX_WIDTH", "640")))
 
     output_dir = Path(os.getenv("OUTPUT_TMP_DIR", "/tmp/ltx"))
     output_dir.mkdir(parents=True, exist_ok=True)
     output_file = output_dir / f"{uuid.uuid4()}.mp4"
 
-    command = [
-        sys.executable,
-        "-m",
-        "ltx_pipelines.distilled",
-        "--transformer-path", str(model_dir / REQUIRED_FILES["transformer"]),
-        "--text-encoder-path", str(model_dir / REQUIRED_FILES["text_encoder"]),
-        "--video-vae-path", str(model_dir / REQUIRED_FILES["video_vae"]),
-        "--audio-vae-path", str(model_dir / REQUIRED_FILES["audio_vae"]),
-        "--spatial-upsampler-path", str(model_dir / REQUIRED_FILES["upsampler"]),
-        "--num-frames", str(data.get("num_frames", 121)),
-        "--height", str(data.get("height", os.getenv("LTX_HEIGHT", "384"))),
-        "--width", str(data.get("width", os.getenv("LTX_WIDTH", "640"))),
-        "--seed", str(data.get("seed", 42)),
-        "--output-path", str(output_file),
-        "--prompt", prompt,
-    ]
-
-    # Em GPUs menores, FP8 + offload de CPU evita OOM.
-    quantization = data.get("quantization", os.getenv("LTX_QUANTIZATION", "fp8-cast"))
-    if quantization and quantization != "none":
-        command += ["--quantization", quantization]
-
-    offload = data.get("offload", os.getenv("LTX_OFFLOAD", "cpu"))
-    if offload and offload != "none":
-        command += ["--offload", offload]
-
-    if data.get("frame_rate"):
-        command += ["--frame-rate", str(data["frame_rate"])]
-
-    print("Executando LTX-2.5:")
-    print(" ".join(command), flush=True)
-
-    env = os.environ.copy()
-    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
-
-    result = subprocess.run(
-        command,
-        cwd=PROJECT_ROOT,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-
-    print(result.stdout, flush=True)
-
-    if result.returncode != 0:
+    try:
+        pipeline, loaded_now = get_pipeline(model_dir)
+    except Exception:
         return {
             "status": "error",
-            "message": result.stdout[-4000:],
+            "message": "Falha ao carregar o pipeline:\n" + traceback.format_exc()[-4000:],
+            "service_version": SERVICE_VERSION,
         }
+
+    print(
+        f"[handler] job prompt={prompt!r} frames={num_frames} {width}x{height} "
+        f"seed={data.get('seed', 42)} loaded_now={loaded_now}",
+        flush=True,
+    )
+
+    started = time.perf_counter()
+    # Um job por vez por worker: evita duas inferências disputando a GPU.
+    with _inference_lock, torch.inference_mode():
+        try:
+            chunks, _, _ = pipeline.stream_chunks(
+                prompt=prompt,
+                seed=int(data.get("seed", 42)),
+                height=height,
+                width=width,
+                frame_rate=frame_rate,
+                images=[],
+                num_frames=num_frames,
+                vae_dtype=torch.bfloat16,
+                tiling_config=AUTO_TILING,
+            )
+            encode_media_segments(
+                chunks,
+                fps=frame_rate,
+                output_path=output_file,
+                video_chunks_number=None,
+            )
+        except Exception:
+            return {
+                "status": "error",
+                "message": traceback.format_exc()[-4000:],
+                "service_version": SERVICE_VERSION,
+            }
+        finally:
+            torch.cuda.empty_cache()
+
+    generation_seconds = round(time.perf_counter() - started, 1)
 
     payload = {
         "status": "success",
+        "service_version": SERVICE_VERSION,
         "prompt": prompt,
         "model_dir": str(model_dir),
+        "model_loaded_this_job": loaded_now,
+        "generation_seconds": generation_seconds,
         "video_local_path": str(output_file),
         "video_size_bytes": output_file.stat().st_size,
     }
@@ -169,4 +238,5 @@ def handler(job):
     return payload
 
 
+print(f"[handler] {SERVICE_VERSION} iniciado", flush=True)
 runpod.serverless.start({"handler": handler})
