@@ -27,7 +27,7 @@ from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noq
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "11-ingredients-guide"
+SERVICE_VERSION = "12-ingredients-attn"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -210,6 +210,17 @@ def _ingredients_lora_path() -> Path:
             print(f"[handler] falha ao baixar em {base}: {exc}", flush=True)
 
     raise RuntimeError(f"nao foi possivel baixar o IC-LoRA Ingredients: {last_error}")
+
+
+def _lora_metadata(lora_path: Path) -> dict:
+    try:
+        from safetensors import safe_open
+
+        with safe_open(str(lora_path), framework="pt") as handle:
+            metadata = handle.metadata() or {}
+        return {k: v for k, v in metadata.items() if k in {"reference_downscale_factor", "reference_temporal_scale_factor"}}
+    except Exception as exc:
+        return {"error": str(exc)}
 
 
 def _make_static_video(sheet: Path, width: int, height: int, num_frames: int, fps: float, out_dir: Path) -> Path:
@@ -577,8 +588,12 @@ def handler(job):
                 vae_dtype=torch.bfloat16,
                 tiling_config=AUTO_TILING,
             )
-            if mode == "ingredients" and reference_mode == "video":
-                call_kwargs["video_conditioning"] = video_conditioning
+            if mode == "ingredients":
+                if reference_mode == "video":
+                    call_kwargs["video_conditioning"] = video_conditioning
+                call_kwargs["conditioning_attention_strength"] = float(
+                    data.get("attention_strength", 1.0)
+                )
             chunks, _, _ = pipeline.stream_chunks(**call_kwargs)
             encode_media_segments(
                 timed_segments(chunks),
@@ -607,6 +622,8 @@ def handler(job):
         "lora_path": str(lora_path) if lora_path is not None else None,
         "reference_video": str(reference_video) if reference_video is not None else None,
         "reference_mode": str(data.get("reference_mode", "guide")) if mode == "ingredients" else None,
+        "attention_strength": float(data.get("attention_strength", 1.0)) if mode == "ingredients" else None,
+        "lora_metadata": _lora_metadata(lora_path) if lora_path is not None else None,
         "offload": _effective_offload or os.getenv("LTX_OFFLOAD", "cpu"),
         "quantization": _effective_quantization or os.getenv("LTX_QUANTIZATION", "fp8-cast"),
         "gpu": _gpu_info(),
