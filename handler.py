@@ -3,6 +3,7 @@ import logging
 import os
 import resource
 import shutil
+import subprocess
 import threading
 import time
 import traceback
@@ -14,8 +15,11 @@ os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
+from ltx_core.loader import LTXV_LORA_COMFY_RENAMING_MAP, LoraPathStrengthAndSDOps  # noqa: E402
 from ltx_core.model.video_vae import AUTO_TILING  # noqa: E402
 from ltx_pipelines.distilled import DistilledPipeline  # noqa: E402
+from ltx_pipelines.ic_lora import ICLoraPipeline, ICLoraStageConfig  # noqa: E402
+from ltx_pipelines.utils.constants import DISTILLED_SIGMA_VALUES  # noqa: E402
 from ltx_pipelines.utils.media_io import encode_media_segments  # noqa: E402
 from ltx_pipelines.utils.model_paths import ModelPaths  # noqa: E402
 from ltx_pipelines.utils.quantization_factory import QuantizationKind  # noqa: E402
@@ -23,7 +27,7 @@ from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noq
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "9-keyframes"
+SERVICE_VERSION = "10-ingredients"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -54,11 +58,14 @@ HF_CACHE_GLOBS = [
     "/root/.cache/huggingface/hub/models--Lightricks--LTX-2.5/snapshots/*",
 ]
 
+INGREDIENTS_REPO = "Lightricks/LTX-2.5-22b-IC-LoRA-Ingredients"
+INGREDIENTS_FILE = "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors"
+
 # O pipeline é carregado uma única vez por worker e reutilizado entre jobs.
 # Com --offload cpu a primeira inferência lê os pesos do disco; as seguintes
 # reutilizam o cache em RAM do próprio processo.
-_pipeline: DistilledPipeline | None = None
-_pipeline_key: tuple[str, str, str] | None = None
+_pipeline: object | None = None
+_pipeline_key: tuple | None = None
 _effective_offload: str = ""
 _effective_quantization: str = ""
 _pipeline_lock = threading.Lock()
@@ -161,7 +168,73 @@ def _fit_size(width: int, height: int, max_side: int = 1024) -> tuple[int, int]:
     return _snap64(round(width * scale)), _snap64(round(height * scale))
 
 
-def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> DistilledPipeline:
+def _ingredients_lora_path() -> Path:
+    override = os.getenv("INGREDIENTS_LORA_PATH")
+    if override and Path(override).is_file():
+        return Path(override)
+
+    candidates = [Path("/runpod-volume/loras"), Path("/tmp/ltx/loras")]
+    target = None
+    for base in candidates:
+        candidate = base / INGREDIENTS_FILE
+        if candidate.is_file() and candidate.stat().st_size > 100 * 1024 * 1024:
+            return candidate
+
+    token = os.getenv("HF_TOKEN") or os.getenv("HUGGING_FACE_HUB_TOKEN")
+    if not token:
+        raise RuntimeError(
+            "IC-LoRA Ingredients nao encontrado. Defina HF_TOKEN no endpoint e aceite os "
+            f"termos em https://huggingface.co/{INGREDIENTS_REPO}"
+        )
+
+    from huggingface_hub import hf_hub_download
+
+    last_error = None
+    for base in candidates:
+        try:
+            base.mkdir(parents=True, exist_ok=True)
+            if target is None:
+                print(f"[handler] baixando IC-LoRA Ingredients para {base}", flush=True)
+                downloaded = hf_hub_download(
+                    repo_id=INGREDIENTS_REPO,
+                    filename=INGREDIENTS_FILE,
+                    local_dir=str(base),
+                    token=token,
+                )
+                return Path(downloaded)
+        except Exception as exc:  # tenta o proximo diretorio
+            last_error = exc
+            print(f"[handler] falha ao baixar em {base}: {exc}", flush=True)
+
+    raise RuntimeError(f"nao foi possivel baixar o IC-LoRA Ingredients: {last_error}")
+
+
+def _make_static_video(sheet: Path, width: int, height: int, num_frames: int, fps: float, out_dir: Path) -> Path:
+    """Repete a reference sheet em um video estatico no tamanho alvo (fundo preto)."""
+    out = out_dir / f"ref_{uuid.uuid4().hex}.mp4"
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,format=yuv420p"
+    )
+    command = [
+        "ffmpeg", "-y", "-loop", "1", "-i", str(sheet),
+        "-frames:v", str(num_frames), "-r", str(fps),
+        "-vf", vf, "-c:v", "libx264", "-preset", "veryfast", "-crf", "18",
+        str(out),
+    ]
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if result.returncode != 0:
+        raise RuntimeError("ffmpeg falhou ao montar o video de referencia: " + result.stdout[-2000:])
+    return out
+
+
+def _build_pipeline(
+    model_dir: Path,
+    quantization: str,
+    offload: str,
+    mode: str = "distilled",
+    lora_path: Path | None = None,
+) -> object:
     model_paths = ModelPaths.from_split(
         transformer_path=str(model_dir / REQUIRED_FILES["transformer"]),
         text_encoder_path=str(model_dir / REQUIRED_FILES["text_encoder"]),
@@ -176,9 +249,30 @@ def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> Distill
     offload_mode = OffloadMode[offload.upper()] if offload and offload != "none" else OffloadMode.NONE
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
+    spatial_upsampler_path = str(model_dir / REQUIRED_FILES["upsampler"])
+
+    if mode == "ingredients":
+        if lora_path is None:
+            raise ValueError("modo ingredients exige o LoRA")
+        return ICLoraPipeline(
+            model_paths=model_paths,
+            spatial_upsampler_path=spatial_upsampler_path,
+            loras=[LoraPathStrengthAndSDOps(str(lora_path), 1.0, LTXV_LORA_COMFY_RENAMING_MAP)],
+            device=device,
+            quantization=policy,
+            offload_mode=offload_mode,
+            stages=(
+                ICLoraStageConfig(
+                    resolution_divisor=1,
+                    apply_ic_lora=True,
+                    sigmas=tuple(DISTILLED_SIGMA_VALUES),
+                ),
+            ),
+        )
+
     return DistilledPipeline(
         model_paths=model_paths,
-        spatial_upsampler_path=str(model_dir / REQUIRED_FILES["upsampler"]),
+        spatial_upsampler_path=spatial_upsampler_path,
         loras=(),
         device=device,
         quantization=policy,
@@ -186,7 +280,11 @@ def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> Distill
     )
 
 
-def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
+def get_pipeline(
+    model_dir: Path,
+    mode: str = "distilled",
+    lora_path: Path | None = None,
+) -> tuple[object, bool]:
     """Retorna o pipeline do worker, construindo-o só na primeira chamada."""
     global _pipeline, _pipeline_key
 
@@ -196,7 +294,7 @@ def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
     offload = os.getenv("LTX_OFFLOAD") or _default_offload()
     _effective_offload = offload
     _effective_quantization = quantization
-    key = (str(model_dir), quantization, offload)
+    key = (str(model_dir), quantization, offload, mode, str(lora_path) if lora_path else "")
 
     with _pipeline_lock:
         if _pipeline is not None and _pipeline_key == key:
@@ -208,8 +306,12 @@ def get_pipeline(model_dir: Path) -> tuple[DistilledPipeline, bool]:
             _pipeline_key = None
 
         started = time.perf_counter()
-        print(f"[handler] carregando pipeline de {model_dir} (quantization={quantization}, offload={offload})", flush=True)
-        _pipeline = _build_pipeline(model_dir, quantization, offload)
+        print(
+            f"[handler] carregando pipeline de {model_dir} "
+            f"(mode={mode}, quantization={quantization}, offload={offload})",
+            flush=True,
+        )
+        _pipeline = _build_pipeline(model_dir, quantization, offload, mode=mode, lora_path=lora_path)
         _pipeline_key = key
         print(f"[handler] pipeline carregado em {time.perf_counter() - started:.1f}s", flush=True)
         return _pipeline, True
@@ -289,6 +391,14 @@ def handler(job):
     except FileNotFoundError as exc:
         return {"status": "error", "message": str(exc), "service_version": SERVICE_VERSION}
 
+    mode = str(data.get("pipeline") or data.get("mode") or "distilled").lower()
+    if mode not in {"distilled", "ingredients"}:
+        return {
+            "status": "error",
+            "message": f"modo invalido: {mode!r} (use 'distilled' ou 'ingredients')",
+            "service_version": SERVICE_VERSION,
+        }
+
     frame_rate = float(data.get("frame_rate", 24))
     num_frames = int(data.get("num_frames", 121))
     num_frames = max(9, min(num_frames, 961))
@@ -301,6 +411,8 @@ def handler(job):
     width_raw = data.get("width") or os.getenv("LTX_WIDTH")
 
     image_ref = data.get("image") or data.get("image_url")
+    if mode == "ingredients":
+        image_ref = data.get("reference_sheet") or data.get("sheet") or image_ref
     input_image_path: Path | None = None
     input_image_size: list[int] | None = None
     image_mode = str(data.get("image_mode", "replace")).lower()
@@ -367,8 +479,42 @@ def handler(job):
                 "service_version": SERVICE_VERSION,
             }
 
+    lora_path: Path | None = None
+    reference_video: Path | None = None
+    video_conditioning: list[tuple[str, float]] = []
+
+    if mode == "ingredients":
+        if input_image_path is None:
+            return {
+                "status": "error",
+                "message": "modo ingredients exige 'reference_sheet' (imagem da folha de personagem)",
+                "service_version": SERVICE_VERSION,
+            }
+        try:
+            lora_path = _ingredients_lora_path()
+            reference_video = _make_static_video(
+                input_image_path, width, height, num_frames, frame_rate, output_dir
+            )
+        except Exception as exc:
+            return {
+                "status": "error",
+                "message": f"Falha ao preparar o IC-LoRA Ingredients: {type(exc).__name__}: {exc}",
+                "service_version": SERVICE_VERSION,
+            }
+
+        video_conditioning = [(str(reference_video), float(data.get("conditioning_strength", 1.0)))]
+
+        sheet_description = data.get("sheet_description")
+        if sheet_description:
+            prompt = f"Reference sheet: {sheet_description} Generated video: {prompt}"
+        elif "reference sheet:" not in prompt.lower():
+            prompt = (
+                "Reference sheet: character reference sheet with the person's face, full body, "
+                "wardrobe and setting shown on a black background. Generated video: " + prompt
+            )
+
     try:
-        pipeline, loaded_now = get_pipeline(model_dir)
+        pipeline, loaded_now = get_pipeline(model_dir, mode=mode, lora_path=lora_path)
     except Exception:
         return {
             "status": "error",
@@ -377,9 +523,10 @@ def handler(job):
         }
 
     print(
-        f"[handler] job prompt={prompt!r} frames={num_frames} {width}x{height} "
+        f"[handler] job mode={mode} prompt={prompt!r} frames={num_frames} {width}x{height} "
         f"seed={data.get('seed', 42)} loaded_now={loaded_now} "
-        f"image={bool(input_image_path)} frames={image_frames_used}",
+        f"image={bool(input_image_path)} frames={image_frames_used} "
+        f"lora={lora_path is not None}",
         flush=True,
     )
 
@@ -402,17 +549,20 @@ def handler(job):
     # Um job por vez por worker: evita duas inferências disputando a GPU.
     with _inference_lock, torch.inference_mode():
         try:
-            chunks, _, _ = pipeline.stream_chunks(
+            call_kwargs = dict(
                 prompt=prompt,
                 seed=int(data.get("seed", 42)),
                 height=height,
                 width=width,
                 frame_rate=frame_rate,
-                images=images,
+                images=[] if mode == "ingredients" else images,
                 num_frames=num_frames,
                 vae_dtype=torch.bfloat16,
                 tiling_config=AUTO_TILING,
             )
+            if mode == "ingredients":
+                call_kwargs["video_conditioning"] = video_conditioning
+            chunks, _, _ = pipeline.stream_chunks(**call_kwargs)
             encode_media_segments(
                 timed_segments(chunks),
                 fps=frame_rate,
@@ -436,6 +586,9 @@ def handler(job):
         "service_version": SERVICE_VERSION,
         "prompt": prompt,
         "model_dir": str(model_dir),
+        "mode": mode,
+        "lora_path": str(lora_path) if lora_path is not None else None,
+        "reference_video": str(reference_video) if reference_video is not None else None,
         "offload": _effective_offload or os.getenv("LTX_OFFLOAD", "cpu"),
         "quantization": _effective_quantization or os.getenv("LTX_QUANTIZATION", "fp8-cast"),
         "gpu": _gpu_info(),
