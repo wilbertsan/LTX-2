@@ -23,7 +23,7 @@ from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noq
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "8.1-image"
+SERVICE_VERSION = "9-keyframes"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -331,14 +331,35 @@ def handler(job):
         height = _snap64(height_raw or "384")
 
     images: list[ImageConditioningInput] = []
+    image_frames_used: list[int] = []
     if input_image_path is not None:
         try:
-            image_frame = int(data.get("image_frame", 0))
             image_strength = float(data.get("image_strength", 1.0))
-            if image_mode == "guide":
-                images = [ImageConditioningInput.guide(str(input_image_path), image_frame, image_strength)]
+            frames_raw = data.get("image_frames")
+            interval = data.get("image_keyframe_interval")
+
+            if frames_raw:
+                if isinstance(frames_raw, str):
+                    frames = [int(part) for part in frames_raw.split(",") if part.strip()]
+                else:
+                    frames = [int(part) for part in frames_raw]
+            elif interval:
+                frames = list(range(0, num_frames, max(1, int(interval))))
             else:
-                images = [ImageConditioningInput.replace(str(input_image_path), image_frame, image_strength)]
+                frames = [int(data.get("image_frame", 0))]
+
+            for idx in sorted({f for f in frames if 0 <= f < num_frames}):
+                # replace só é válido no frame 0 (início de um latent causal);
+                # os demais frames funcionam como guide.
+                if image_mode == "replace" and idx == 0:
+                    images.append(ImageConditioningInput.replace(str(input_image_path), 0, image_strength))
+                else:
+                    images.append(ImageConditioningInput.guide(str(input_image_path), idx, image_strength))
+                image_frames_used.append(idx)
+
+            if not images:
+                images = [ImageConditioningInput.replace(str(input_image_path), 0, image_strength)]
+                image_frames_used = [0]
         except Exception as exc:
             return {
                 "status": "error",
@@ -357,7 +378,8 @@ def handler(job):
 
     print(
         f"[handler] job prompt={prompt!r} frames={num_frames} {width}x{height} "
-        f"seed={data.get('seed', 42)} loaded_now={loaded_now} image={bool(input_image_path)}",
+        f"seed={data.get('seed', 42)} loaded_now={loaded_now} "
+        f"image={bool(input_image_path)} frames={image_frames_used}",
         flush=True,
     )
 
@@ -423,6 +445,7 @@ def handler(job):
         "input_image": str(input_image_path) if input_image_path is not None else None,
         "input_image_size": input_image_size,
         "image_mode": image_mode if input_image_path is not None else None,
+        "image_frames_used": image_frames_used,
         "model_loaded_this_job": loaded_now,
         "generation_seconds": generation_seconds,
         "first_segment_seconds": first_segment_seconds,
