@@ -23,7 +23,7 @@ from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noq
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "8-image"
+SERVICE_VERSION = "8.1-image"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -114,6 +114,18 @@ def _load_input_image(value: str, output_dir: Path) -> tuple[Path, int, int]:
     output_dir.mkdir(parents=True, exist_ok=True)
     raw = output_dir / f"input_{uuid.uuid4().hex}.bin"
 
+    value = value.strip()
+
+    looks_like_path = (
+        value.startswith(("/", "file://", "\\\\"))
+        or (len(value) > 1 and value[1] == ":" and value[0].isalpha())
+    )
+    if looks_like_path:
+        raise ValueError(
+            "o worker nao acessa arquivos locais; envie uma URL http(s), "
+            "data URI (data:image/...;base64,...) ou base64 do conteudo"
+        )
+
     if value.startswith("data:"):
         _, b64 = value.split(",", 1)
         raw.write_bytes(base64.b64decode(b64))
@@ -125,7 +137,14 @@ def _load_input_image(value: str, output_dir: Path) -> tuple[Path, int, int]:
             raise ValueError("imagem maior que 20 MB")
         raw.write_bytes(payload)
     else:
-        raw.write_bytes(base64.b64decode(value))
+        compact = "".join(value.split())
+        compact += "=" * (-len(compact) % 4)
+        try:
+            raw.write_bytes(base64.b64decode(compact, validate=True))
+        except Exception as exc:
+            raise ValueError(
+                "imagem invalida: envie URL http(s) ou base64/data URI valido"
+            ) from exc
 
     with Image.open(raw) as img:
         rgb = img.convert("RGB")
