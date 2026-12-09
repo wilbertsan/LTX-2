@@ -27,7 +27,7 @@ from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noq
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "10-ingredients"
+SERVICE_VERSION = "11-ingredients-guide"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -490,11 +490,24 @@ def handler(job):
                 "message": "modo ingredients exige 'reference_sheet' (imagem da folha de personagem)",
                 "service_version": SERVICE_VERSION,
             }
+        reference_mode = str(data.get("reference_mode", "guide")).lower()
+        reference_strength = float(data.get("conditioning_strength", 1.0))
         try:
             lora_path = _ingredients_lora_path()
-            reference_video = _make_static_video(
-                input_image_path, width, height, num_frames, frame_rate, output_dir
-            )
+            if reference_mode == "video":
+                # modo antigo: folha repetida como video de condicionamento
+                reference_video = _make_static_video(
+                    input_image_path, width, height, num_frames, frame_rate, output_dir
+                )
+                images = []
+            else:
+                # guia oficial: imagem unica fora do clip (attention conditioning)
+                reference_frame = int(data.get("reference_frame", 0))
+                images = [
+                    ImageConditioningInput.guide(
+                        str(input_image_path), reference_frame, reference_strength
+                    )
+                ]
         except Exception as exc:
             return {
                 "status": "error",
@@ -502,7 +515,8 @@ def handler(job):
                 "service_version": SERVICE_VERSION,
             }
 
-        video_conditioning = [(str(reference_video), float(data.get("conditioning_strength", 1.0)))]
+        if reference_mode == "video":
+            video_conditioning = [(str(reference_video), reference_strength)]
 
         sheet_description = data.get("sheet_description")
         if sheet_description:
@@ -555,12 +569,12 @@ def handler(job):
                 height=height,
                 width=width,
                 frame_rate=frame_rate,
-                images=[] if mode == "ingredients" else images,
+                images=images,
                 num_frames=num_frames,
                 vae_dtype=torch.bfloat16,
                 tiling_config=AUTO_TILING,
             )
-            if mode == "ingredients":
+            if mode == "ingredients" and reference_mode == "video":
                 call_kwargs["video_conditioning"] = video_conditioning
             chunks, _, _ = pipeline.stream_chunks(**call_kwargs)
             encode_media_segments(
@@ -589,6 +603,7 @@ def handler(job):
         "mode": mode,
         "lora_path": str(lora_path) if lora_path is not None else None,
         "reference_video": str(reference_video) if reference_video is not None else None,
+        "reference_mode": str(data.get("reference_mode", "guide")) if mode == "ingredients" else None,
         "offload": _effective_offload or os.getenv("LTX_OFFLOAD", "cpu"),
         "quantization": _effective_quantization or os.getenv("LTX_QUANTIZATION", "fp8-cast"),
         "gpu": _gpu_info(),
@@ -599,6 +614,7 @@ def handler(job):
         "input_image_size": input_image_size,
         "image_mode": image_mode if input_image_path is not None else None,
         "image_frames_used": image_frames_used,
+        "reference_frame": int(data.get("reference_frame", 0)) if mode == "ingredients" else None,
         "model_loaded_this_job": loaded_now,
         "generation_seconds": generation_seconds,
         "first_segment_seconds": first_segment_seconds,
