@@ -6,6 +6,7 @@ import shutil
 import threading
 import time
 import traceback
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -18,11 +19,11 @@ from ltx_pipelines.distilled import DistilledPipeline  # noqa: E402
 from ltx_pipelines.utils.media_io import encode_media_segments  # noqa: E402
 from ltx_pipelines.utils.model_paths import ModelPaths  # noqa: E402
 from ltx_pipelines.utils.quantization_factory import QuantizationKind  # noqa: E402
-from ltx_pipelines.utils.types import OffloadMode  # noqa: E402
+from ltx_pipelines.utils.types import ImageConditioningInput, OffloadMode  # noqa: E402
 import runpod  # noqa: E402
 import torch  # noqa: E402
 
-SERVICE_VERSION = "7-deliver"
+SERVICE_VERSION = "8-image"
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 
@@ -104,6 +105,41 @@ def find_model_dir(override=None) -> Path:
 
 def _snap64(value: int) -> int:
     return max(64, int(round(int(value) / 64.0)) * 64)
+
+
+def _load_input_image(value: str, output_dir: Path) -> tuple[Path, int, int]:
+    """Aceita URL http(s), data URI ou base64 puro; salva como PNG RGB."""
+    from PIL import Image  # import tardio: PIL só é necessário quando há imagem
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw = output_dir / f"input_{uuid.uuid4().hex}.bin"
+
+    if value.startswith("data:"):
+        _, b64 = value.split(",", 1)
+        raw.write_bytes(base64.b64decode(b64))
+    elif value.startswith(("http://", "https://")):
+        request = urllib.request.Request(value, headers={"User-Agent": "ltx-serverless/1.0"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            payload = response.read(20 * 1024 * 1024 + 1)
+        if len(payload) > 20 * 1024 * 1024:
+            raise ValueError("imagem maior que 20 MB")
+        raw.write_bytes(payload)
+    else:
+        raw.write_bytes(base64.b64decode(value))
+
+    with Image.open(raw) as img:
+        rgb = img.convert("RGB")
+        width, height = rgb.size
+        path = output_dir / f"input_{uuid.uuid4().hex}.png"
+        rgb.save(path)
+
+    raw.unlink(missing_ok=True)
+    return path, width, height
+
+
+def _fit_size(width: int, height: int, max_side: int = 1024) -> tuple[int, int]:
+    scale = min(1.0, max_side / max(width, height))
+    return _snap64(round(width * scale)), _snap64(round(height * scale))
 
 
 def _build_pipeline(model_dir: Path, quantization: str, offload: str) -> DistilledPipeline:
@@ -237,12 +273,59 @@ def handler(job):
     frame_rate = float(data.get("frame_rate", 24))
     num_frames = int(data.get("num_frames", 121))
     num_frames = max(9, min(num_frames, 961))
-    height = _snap64(data.get("height", os.getenv("LTX_HEIGHT", "384")))
-    width = _snap64(data.get("width", os.getenv("LTX_WIDTH", "640")))
 
     output_dir = Path(os.getenv("OUTPUT_TMP_DIR", "/tmp/ltx"))
     output_dir.mkdir(parents=True, exist_ok=True)
     output_file = output_dir / f"{uuid.uuid4()}.mp4"
+
+    height_raw = data.get("height") or os.getenv("LTX_HEIGHT")
+    width_raw = data.get("width") or os.getenv("LTX_WIDTH")
+
+    image_ref = data.get("image") or data.get("image_url")
+    input_image_path: Path | None = None
+    input_image_size: list[int] | None = None
+    image_mode = str(data.get("image_mode", "replace")).lower()
+
+    if image_ref:
+        try:
+            input_image_path, image_w, image_h = _load_input_image(str(image_ref), output_dir)
+        except Exception as exc:
+            return {
+                "status": "error",
+                "message": f"Falha ao carregar a imagem: {type(exc).__name__}: {exc}",
+                "service_version": SERVICE_VERSION,
+            }
+        input_image_size = [image_w, image_h]
+
+        if width_raw and height_raw:
+            width, height = _snap64(width_raw), _snap64(height_raw)
+        elif width_raw:
+            width = _snap64(width_raw)
+            height = _snap64(round(width * image_h / image_w))
+        elif height_raw:
+            height = _snap64(height_raw)
+            width = _snap64(round(height * image_w / image_h))
+        else:
+            width, height = _fit_size(image_w, image_h)
+    else:
+        width = _snap64(width_raw or "640")
+        height = _snap64(height_raw or "384")
+
+    images: list[ImageConditioningInput] = []
+    if input_image_path is not None:
+        try:
+            image_frame = int(data.get("image_frame", 0))
+            image_strength = float(data.get("image_strength", 1.0))
+            if image_mode == "guide":
+                images = [ImageConditioningInput.guide(str(input_image_path), image_frame, image_strength)]
+            else:
+                images = [ImageConditioningInput.replace(str(input_image_path), image_frame, image_strength)]
+        except Exception as exc:
+            return {
+                "status": "error",
+                "message": f"Condicionamento de imagem invalido: {exc}",
+                "service_version": SERVICE_VERSION,
+            }
 
     try:
         pipeline, loaded_now = get_pipeline(model_dir)
@@ -255,7 +338,7 @@ def handler(job):
 
     print(
         f"[handler] job prompt={prompt!r} frames={num_frames} {width}x{height} "
-        f"seed={data.get('seed', 42)} loaded_now={loaded_now}",
+        f"seed={data.get('seed', 42)} loaded_now={loaded_now} image={bool(input_image_path)}",
         flush=True,
     )
 
@@ -284,7 +367,7 @@ def handler(job):
                 height=height,
                 width=width,
                 frame_rate=frame_rate,
-                images=[],
+                images=images,
                 num_frames=num_frames,
                 vae_dtype=torch.bfloat16,
                 tiling_config=AUTO_TILING,
@@ -318,6 +401,9 @@ def handler(job):
         "gpu_peak_allocated_gb": (
             round(torch.cuda.max_memory_allocated() / 1024**3, 2) if torch.cuda.is_available() else None
         ),
+        "input_image": str(input_image_path) if input_image_path is not None else None,
+        "input_image_size": input_image_size,
+        "image_mode": image_mode if input_image_path is not None else None,
         "model_loaded_this_job": loaded_now,
         "generation_seconds": generation_seconds,
         "first_segment_seconds": first_segment_seconds,
