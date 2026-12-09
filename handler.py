@@ -58,8 +58,11 @@ HF_CACHE_GLOBS = [
     "/root/.cache/huggingface/hub/models--Lightricks--LTX-2.5/snapshots/*",
 ]
 
-INGREDIENTS_REPO = "Lightricks/LTX-2.5-22b-IC-LoRA-Ingredients"
-INGREDIENTS_FILE = "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors"
+# Permite trocar para o adapter 2.3 (usado pelo workflow oficial 2.5) via env:
+#   INGREDIENTS_REPO=Lightricks/LTX-2.3-22b-IC-LoRA-Ingredients
+#   INGREDIENTS_FILE=ltx-2.3-22b-ic-lora-ingredients-0.9.safetensors
+INGREDIENTS_REPO = os.getenv("INGREDIENTS_REPO", "Lightricks/LTX-2.5-22b-IC-LoRA-Ingredients")
+INGREDIENTS_FILE = os.getenv("INGREDIENTS_FILE", "ltx-2.5-22b-ic-lora-ingredients-0.9.safetensors")
 
 # O pipeline é carregado uma única vez por worker e reutilizado entre jobs.
 # Com --offload cpu a primeira inferência lê os pesos do disco; as seguintes
